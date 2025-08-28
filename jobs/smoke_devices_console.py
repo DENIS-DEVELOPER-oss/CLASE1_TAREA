@@ -1,0 +1,46 @@
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import from_json, col, explode, to_timestamp, size
+from pyspark.sql.types import StructType, StructField, StringType, IntegerType, DoubleType, ArrayType
+
+KAFKA="kafka:9092"; TOPIC="device-events"
+spark = SparkSession.builder.appName("smoke-devices").getOrCreate()
+
+device_schema = StructType([
+    StructField("deviceId", StringType()),
+    StructField("temperature", DoubleType()),
+    StructField("measure", StringType()),
+    StructField("status", StringType())
+])
+event_schema = StructType([
+    StructField("eventId", StringType()),
+    StructField("eventOffset", IntegerType()),
+    StructField("eventPublisher", StringType()),
+    StructField("customerId", StringType()),
+    StructField("data", StructType([StructField("devices", ArrayType(device_schema))])),
+    StructField("eventTime", StringType())  # "2023-01-05 11:13:53.643364"
+])
+
+raw = (spark.readStream.format("kafka")
+       .option("kafka.bootstrap.servers", KAFKA)
+       .option("subscribe", TOPIC)
+       .option("startingOffsets", "earliest")
+       .load())
+
+json_df = raw.selectExpr("CAST(value AS STRING) AS json").select(from_json(col("json"), event_schema).alias("e"))
+json_df = json_df.filter(col("e.data.devices").isNotNull() & (size(col("e.data.devices")) > 0))
+
+flat = (json_df
+        .select(
+            to_timestamp(col("e.eventTime"), "yyyy-MM-dd HH:mm:ss.SSSSSS").alias("event_time"),
+            explode("e.data.devices").alias("d")
+        )
+        .filter(col("event_time").isNotNull())
+        .select(
+            "event_time",
+            col("d.deviceId").alias("device_id"),
+            col("d.temperature").alias("temperature"),
+            col("d.status").alias("status")
+        ))
+
+q = (flat.writeStream.format("console").option("truncate","false").start())
+q.awaitTermination()
